@@ -4,18 +4,22 @@ Version numbers follow MAJOR.MINOR.PATCH. `version.h` defines the app version an
 monotonically increasing bundle build number. A stable release uses tag `vVERSION`.
 Only published, non-prerelease GitHub Releases are offered as updates.
 
-## Unreleased
+## 2.8.0 — 2026-12-06
 
 ### Changed
 - Move the Right Option key to a new Extras tab. Right Option now stays Right
   Option by default; record any key or combination (e.g. ⌃Space or F18 for an
   input-source switch) to send instead. The key is remapped only when some
-  shortcut differs from Right Option.
+  shortcut differs from Right Option. If you used the previous Right Option →
+  F18 default, record F18 in the Extras tab after upgrading.
 - Add per-app shortcuts, e.g. Right ⌥ for Windows App so a remote Windows session
-  receives its Hangul key.
+  receives its Hangul key. Only F18 from a Keyboard II with an identified HID
+  sender is converted; other keyboards and unknown sources pass through unchanged.
 - Remove the "Move TrackPoint to verify sensitivity" status and the Try 1 /
-  Try 9 buttons from the settings window. Only F18 from a Keyboard II with an identified HID sender
-  is converted; other keyboards and unknown sources pass through unchanged.
+  Try 9 buttons from the settings window.
+- Verified on a USB Keyboard II: the recorded shortcut switches input sources on
+  the Mac and Windows App receives Right ⌥. Bluetooth attribution is covered by
+  tests only.
 
 ## 2.7.1 — 2026-11-17
 
