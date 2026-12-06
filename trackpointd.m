@@ -1,7 +1,8 @@
 /*
  * trackpointd.m — ThinkPad TrackPoint macOS menu bar app
  *
- * Key remap: per-device hidutil — modifier swap and Right Option -> F18
+ * Key remap: per-device hidutil — modifier swap and Right Option -> F18,
+ *            then F18 -> a configurable shortcut (per frontmost app)
  * Unified CGEventTap at kCGHIDEventTap:
  *   - Native middle-button filtering (firmware owns wheel generation)
  *   - Software sensitivity fallback
@@ -54,6 +55,16 @@
 #define PREF_F12_FILES    @"tpF12Files"
 #define PREF_ENABLED      @"tpEnabled"
 #define PREF_BLOCK_MIDDLE @"tpBlockMiddleClick"
+#define PREF_RO_SHORTCUT  @"tpRightOptionShortcut"
+#define PREF_RO_APPS      @"tpRightOptionApps"
+
+/* hidutil turns Right Option into F18 on the matched keyboard only; the event
+ * tap then turns that device's F18 into the configured shortcut. */
+#define TP_KEY_F18        79
+#define TP_SHORTCUT_FLAGS (kCGEventFlagMaskShift | kCGEventFlagMaskControl | \
+                           kCGEventFlagMaskAlternate | kCGEventFlagMaskCommand)
+#define TP_PENDING_KEYBOARD_RO (-3) /* recorder: Keyboard II Right Option (F18) held */
+#define TP_RO_APPS_MAX    32
 
 #define LOG(fmt, ...) fprintf(stderr, "[tp] " fmt "\n", ##__VA_ARGS__)
 
@@ -71,6 +82,122 @@ static bool    s_fnLock = false;
 static bool    s_naturalScroll = false;
 static NSTimer      *s_imTimer = nil;       /* Input Monitoring permission poll timer */
 static IOHIDManagerRef s_hidManager = NULL;
+
+/* ── Right Option shortcut ─────────────────────────────────────
+ * A shortcut is {key, flags, label}; app overrides add {bundle, name}.
+ * A modifier key alone (e.g. Right Option for Windows App) has flags 0. */
+static NSDictionary *s_roShortcut = nil;
+static NSArray<NSDictionary *> *s_roApps = nil;
+static bool s_roRecording = false;     /* settings recorder sees raw F18 */
+static bool s_roActive = false;        /* a converted press is held */
+static CGKeyCode s_roActiveKey = 0;
+static CGEventFlags s_roActiveMods = 0; /* modifiers synthesized for the press */
+
+static bool tp_is_modifier_key(CGKeyCode key) {
+    return key >= 54 && key <= 62 && key != 57; /* excludes Caps Lock */
+}
+
+static CGEventFlags tp_modifier_key_flag(CGKeyCode key) {
+    switch (key) {
+        case 54: case 55: return kCGEventFlagMaskCommand;
+        case 56: case 60: return kCGEventFlagMaskShift;
+        case 58: case 61: return kCGEventFlagMaskAlternate;
+        case 59: case 62: return kCGEventFlagMaskControl;
+        default: return 0;
+    }
+}
+
+/* Device-dependent side bits (NX_DEVICE*KEYMASK) so apps can tell left from right. */
+static CGEventFlags tp_modifier_side_flag(CGKeyCode key) {
+    switch (key) {
+        case 59: return 0x01;   case 56: return 0x02;   case 60: return 0x04;
+        case 55: return 0x08;   case 54: return 0x10;   case 58: return 0x20;
+        case 61: return 0x40;   case 62: return 0x2000;
+        default: return 0;
+    }
+}
+
+static NSString *tp_shortcut_label(CGKeyCode key, CGEventFlags flags, NSString *chars) {
+    static NSDictionary<NSNumber *, NSString *> *names;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        names = @{@49:@"Space", @36:@"Return", @48:@"Tab", @51:@"Delete", @53:@"Esc",
+            @123:@"←", @124:@"→", @125:@"↓", @126:@"↑", @102:@"英数", @104:@"かな",
+            @122:@"F1", @120:@"F2", @99:@"F3", @118:@"F4", @96:@"F5", @97:@"F6",
+            @98:@"F7", @100:@"F8", @101:@"F9", @109:@"F10", @103:@"F11", @111:@"F12",
+            @105:@"F13", @107:@"F14", @113:@"F15", @106:@"F16", @64:@"F17", @79:@"F18",
+            @80:@"F19", @90:@"F20", @54:@"Right ⌘", @55:@"Left ⌘", @56:@"Left ⇧",
+            @60:@"Right ⇧", @58:@"Left ⌥", @61:@"Right ⌥", @59:@"Left ⌃", @62:@"Right ⌃"};
+    });
+    NSMutableString *label = [NSMutableString string];
+    if (flags & kCGEventFlagMaskControl) [label appendString:@"⌃"];
+    if (flags & kCGEventFlagMaskAlternate) [label appendString:@"⌥"];
+    if (flags & kCGEventFlagMaskShift) [label appendString:@"⇧"];
+    if (flags & kCGEventFlagMaskCommand) [label appendString:@"⌘"];
+    NSString *name = names[@(key)];
+    NSString *typed = [chars stringByTrimmingCharactersInSet:
+        NSCharacterSet.whitespaceAndNewlineCharacterSet].uppercaseString;
+    if (!name) name = typed.length == 1 ? typed : [NSString stringWithFormat:@"Key %u", key];
+    [label appendString:name];
+    return label;
+}
+
+/* Right Option stays Right Option unless the user picks something else. */
+static NSDictionary *tp_default_shortcut(void) {
+    return @{@"key":@61, @"flags":@0, @"label":@"Right ⌥"};
+}
+
+/* Stored preferences are untrusted: reject wrong types and unusable keys. */
+static NSDictionary *tp_valid_shortcut(id value) {
+    if (![value isKindOfClass:NSDictionary.class]) return nil;
+    id key = value[@"key"], flags = value[@"flags"], label = value[@"label"];
+    if (![key isKindOfClass:NSNumber.class] || ![flags isKindOfClass:NSNumber.class]) return nil;
+    NSInteger code = [key integerValue];
+    if (code < 0 || code > 127 || code == 57 || code == 63) return nil; /* Caps Lock, Fn */
+    CGEventFlags mask = tp_is_modifier_key((CGKeyCode)code)
+        ? 0 : ([flags unsignedLongLongValue] & TP_SHORTCUT_FLAGS);
+    NSString *text = [label isKindOfClass:NSString.class] && [label length] &&
+        [label length] <= 32 ? label : tp_shortcut_label((CGKeyCode)code, mask, nil);
+    NSMutableDictionary *result = [@{@"key":@(code), @"flags":@(mask), @"label":text} mutableCopy];
+    for (NSString *field in @[@"bundle", @"name"])
+        if ([value[field] isKindOfClass:NSString.class] && [value[field] length])
+            result[field] = value[field];
+    return result;
+}
+
+static NSArray<NSDictionary *> *tp_valid_app_shortcuts(id value) {
+    NSMutableArray *apps = [NSMutableArray array];
+    NSMutableSet *seen = [NSMutableSet set];
+    if (![value isKindOfClass:NSArray.class]) return apps;
+    for (id item in value) {
+        NSDictionary *app = tp_valid_shortcut(item);
+        if (!app[@"bundle"] || [seen containsObject:app[@"bundle"]]) continue;
+        [seen addObject:app[@"bundle"]];
+        [apps addObject:app];
+        if (apps.count >= TP_RO_APPS_MAX) break;
+    }
+    return apps;
+}
+
+static NSDictionary *tp_shortcut_for_app(NSString *bundle) {
+    if (bundle)
+        for (NSDictionary *app in s_roApps)
+            if ([app[@"bundle"] isEqualToString:bundle]) return app;
+    return s_roShortcut ?: tp_default_shortcut();
+}
+
+static bool tp_is_plain_right_option(NSDictionary *shortcut) {
+    return [shortcut[@"key"] intValue] == 61 && [shortcut[@"flags"] unsignedLongLongValue] == 0;
+}
+
+/* Remap Right Option to F18 only when some shortcut differs from Right Option
+ * itself; otherwise the real key goes through untouched. */
+static bool tp_right_option_remapped(void) {
+    if (!tp_is_plain_right_option(s_roShortcut ?: tp_default_shortcut())) return true;
+    for (NSDictionary *app in s_roApps)
+        if (!tp_is_plain_right_option(app)) return true;
+    return false;
+}
 
 typedef NS_ENUM(NSInteger, TPF12Mode) {
     TPF12Disabled = 0,
@@ -174,6 +301,8 @@ static void refresh_ui(void);
 static void apply_key_remap(void);
 static void apply_hardware_settings(void);
 static void reset_gesture_state(void);
+static void release_right_option(CGEventTapProxy proxy, CGEventFlags base);
+static bool tp_f18_from_keyboard(CGEventRef event);
 static void set_block_middle(bool on);
 static NSURL *validated_http_url(NSString *value);
 static void run_f12_action(void);
@@ -606,6 +735,13 @@ static NSRect permission_guide_frame(NSRect settings, NSRect screen, NSSize size
 @property (strong) NSTextField *accessStatus;
 @property (strong) NSTextField *inputStatus;
 @property (strong) NSButton    *f18Check;
+@property (strong) NSButton    *roDefaultButton;
+@property (strong) NSTableView *roAppsTable;
+@property (strong) NSButton    *roRemoveBtn;
+@property (strong) NSButton    *roRecordBtn;
+@property (strong) id          roMonitor;
+@property (assign) NSInteger   roRecordRow;      /* -1 default, -2 idle */
+@property (assign) NSInteger   roPendingModifier;
 @property (strong) NSButton    *swapCheck;
 @property (strong) NSButton    *fnLockCheck;
 @property (strong) NSButton    *preferredCheck;
@@ -613,8 +749,6 @@ static NSRect permission_guide_frame(NSRect settings, NSRect screen, NSSize size
 @property (strong) NSSlider    *slider;
 @property (strong) NSTextField *valueLabel;
 @property (strong) NSTextField *applyStatus;
-@property (strong) NSButton    *slowTestButton;
-@property (strong) NSButton    *fastTestButton;
 @property (strong) NSButton    *accessibilityBtn;
 @property (strong) NSButton    *inputMonitoringBtn;
 @property (strong) NSTextField *f12Summary;
@@ -716,22 +850,6 @@ static SettingsWindowController *g_settings = nil;
     self.applyStatus.hidden = YES;
     [pointerBox addSubview:self.applyStatus];
 
-    self.slowTestButton = [NSButton buttonWithTitle:@"Try 1" target:self
-                                             action:@selector(trySlow:)];
-    self.slowTestButton.bezelStyle = NSBezelStyleRounded;
-    self.slowTestButton.frame = NSMakeRect(302, 5, 62, 26);
-    self.slowTestButton.toolTip = @"Apply the slowest hardware level for comparison.";
-    self.slowTestButton.hidden = YES;
-    [pointerBox addSubview:self.slowTestButton];
-
-    self.fastTestButton = [NSButton buttonWithTitle:@"Try 9" target:self
-                                             action:@selector(tryFast:)];
-    self.fastTestButton.bezelStyle = NSBezelStyleRounded;
-    self.fastTestButton.frame = NSMakeRect(370, 5, 62, 26);
-    self.fastTestButton.toolTip = @"Apply the fastest hardware level for comparison.";
-    self.fastTestButton.hidden = YES;
-    [pointerBox addSubview:self.fastTestButton];
-
     self.preferredCheck = [NSButton checkboxWithTitle:@"ThinkPad Preferred Scrolling"
                            target:self action:@selector(togglePreferredScroll:)];
     self.preferredCheck.frame = NSMakeRect(32, 146, 420, 22);
@@ -789,11 +907,6 @@ static SettingsWindowController *g_settings = nil;
     self.applyStatus.hidden = NO;
     self.applyStatus.frame = NSMakeRect(32, 16, 260, 16);
     [macView addSubview:self.applyStatus];
-    self.slowTestButton.hidden = self.fastTestButton.hidden = NO;
-    self.slowTestButton.frame = NSMakeRect(304, 10, 70, 26);
-    self.fastTestButton.frame = NSMakeRect(384, 10, 70, 26);
-    [macView addSubview:self.slowTestButton];
-    [macView addSubview:self.fastTestButton];
     macItem.view = macView;
     [tabs addTabViewItem:macItem];
 
@@ -845,10 +958,6 @@ static SettingsWindowController *g_settings = nil;
                        target:self action:@selector(toggleFnLock:)];
     self.fnLockCheck.frame = NSMakeRect(14, 58, 410, 20);
     [keysBox addSubview:self.fnLockCheck];
-    self.f18Check = [NSButton checkboxWithTitle:@"Right Option → F18"
-                     target:self action:@selector(toggleF18:)];
-    self.f18Check.frame = NSMakeRect(14, 35, 200, 20);
-    [keysBox addSubview:self.f18Check];
     self.swapCheck = [NSButton checkboxWithTitle:@"Left Option ↔ Left Command"
                       target:self action:@selector(toggleSwap:)];
     self.swapCheck.frame = NSMakeRect(224, 35, 214, 20);
@@ -904,8 +1013,14 @@ static SettingsWindowController *g_settings = nil;
     keysBox.frame=NSMakeRect(18,314,452,88);
     [keyboardView addSubview:keysBox];
     self.fnLockCheck.frame=NSMakeRect(14,42,424,20);
-    self.f18Check.frame=NSMakeRect(14,12,200,20);
-    self.swapCheck.frame=NSMakeRect(224,12,214,20);
+    self.swapCheck.frame=NSMakeRect(14,12,424,20);
+
+    NSTabViewItem *extrasItem=[[NSTabViewItem alloc] initWithIdentifier:@"extras"];
+    extrasItem.label=@"Extras";
+    NSView *extrasView=[[NSView alloc] initWithFrame:NSMakeRect(0,0,484,418)];
+    extrasItem.view=extrasView;
+    [tabs insertTabViewItem:extrasItem atIndex:2];
+    [self buildRightOptionBox:extrasView];
 
     TPWindowsGroupBox *f12Box=[[TPWindowsGroupBox alloc] initWithFrame:NSMakeRect(18,64,452,220)];
     f12Box.title=@"F12 User Defined Key";
@@ -924,14 +1039,12 @@ static SettingsWindowController *g_settings = nil;
     [extrasBox addSubview:self.blockMiddleCheck];
     [windowsView addSubview:extrasBox];
     [windowsView addSubview:self.applyStatus];
-    [windowsView addSubview:self.slowTestButton];
-    [windowsView addSubview:self.fastTestButton];
 
     macView.frame=NSMakeRect(0,0,484,418);
     deviceBox.frame=NSMakeRect(18,340,452,58);
     permissionsBox.frame=NSMakeRect(18,196,452,128);
 
-    for (NSView *page in @[windowsView,keyboardView,macView,supportView])
+    for (NSView *page in @[windowsView,keyboardView,extrasView,macView,supportView])
         tp_apply_windows_theme(page);
     // Fit explanatory text after applying the final font, then stack with one gap.
     supportView.frame=NSMakeRect(0,0,484,418);
@@ -954,7 +1067,7 @@ static SettingsWindowController *g_settings = nil;
         tp_apply_windows_theme(button);
     }
     // Native macOS extensions remain scrollable without changing the Windows page size.
-    for (NSTabViewItem *item in @[keyboardItem,macItem,supportItem]) {
+    for (NSTabViewItem *item in @[keyboardItem,extrasItem,macItem,supportItem]) {
         NSView *document=item.view;
         NSScrollView *scroll=[[NSScrollView alloc] initWithFrame:NSMakeRect(0,0,484,418)];
         scroll.hasVerticalScroller=YES; scroll.drawsBackground=YES;
@@ -970,7 +1083,7 @@ static SettingsWindowController *g_settings = nil;
     close.frame=NSMakeRect(460,0,40,30);close.accessibilityLabel=@"Close";
     [titleBar addSubview:close];
     NSMutableArray *tabButtons=[NSMutableArray array];
-    NSArray *widths=@[@108,@104,@116,@140];
+    NSArray *widths=@[@100,@88,@72,@100,@124];
     CGFloat tabX=8;
     for (NSUInteger i=0;i<tabs.numberOfTabViewItems;i++) {
         NSButton *button=[NSButton buttonWithTitle:[tabs tabViewItemAtIndex:i].label target:self action:@selector(selectPropertyTab:)];
@@ -982,6 +1095,192 @@ static SettingsWindowController *g_settings = nil;
     }
     self.propertyTabButtons=tabButtons;
     [tabs selectTabViewItem:windowsItem];
+    [self syncState];
+}
+
+- (void)buildRightOptionBox:(NSView *)page {
+    self.roRecordRow=-2;
+    TPWindowsGroupBox *box=[[TPWindowsGroupBox alloc] initWithFrame:NSMakeRect(18,20,452,382)];
+    box.title=@"Right Option Key";
+    [page addSubview:box];
+    self.f18Check=[NSButton checkboxWithTitle:@"Use Right Option as a shortcut key"
+                   target:self action:@selector(toggleF18:)];
+    self.f18Check.frame=NSMakeRect(14,334,424,20);
+    [box addSubview:self.f18Check];
+    NSTextField *defaultLabel=[NSTextField labelWithString:@"Default shortcut:"];
+    defaultLabel.frame=NSMakeRect(14,300,120,20);
+    [box addSubview:defaultLabel];
+    self.roDefaultButton=[NSButton buttonWithTitle:@"" target:self action:@selector(recordDefaultShortcut:)];
+    self.roDefaultButton.frame=NSMakeRect(140,294,150,28);
+    self.roDefaultButton.toolTip=@"Click, then press the key or key combination to send.";
+    [box addSubview:self.roDefaultButton];
+    NSTextField *help=[NSTextField wrappingLabelWithString:
+        @"Click a shortcut, then press keys to record it, e.g. ⌃Space or F18 for "
+         "your input-source switch. Apps listed below get their own key instead, "
+         "e.g. Windows App → Right ⌥ (Hangul key in Korean Windows)."];
+    help.font=[NSFont systemFontOfSize:11];
+    help.frame=NSMakeRect(14,236,424,52);
+    [box addSubview:help];
+
+    NSScrollView *scroll=[[NSScrollView alloc] initWithFrame:NSMakeRect(14,58,424,170)];
+    scroll.hasVerticalScroller=YES; scroll.borderType=NSBezelBorder;
+    self.roAppsTable=[[NSTableView alloc] initWithFrame:NSMakeRect(0,0,424,170)];
+    NSTableColumn *appColumn=[[NSTableColumn alloc] initWithIdentifier:@"app"];
+    appColumn.title=@"Application"; appColumn.width=250;
+    NSTableColumn *keyColumn=[[NSTableColumn alloc] initWithIdentifier:@"key"];
+    keyColumn.title=@"Shortcut"; keyColumn.width=150;
+    [self.roAppsTable addTableColumn:appColumn];
+    [self.roAppsTable addTableColumn:keyColumn];
+    self.roAppsTable.dataSource=self; self.roAppsTable.delegate=self;
+    self.roAppsTable.allowsMultipleSelection=YES;
+    self.roAppsTable.accessibilityLabel=@"Applications with their own Right Option shortcut";
+    scroll.documentView=self.roAppsTable;
+    [box addSubview:scroll];
+
+    NSButton *add=[NSButton buttonWithTitle:@"Add App…" target:self action:@selector(addShortcutApp:)];
+    add.frame=NSMakeRect(14,18,100,28); [box addSubview:add];
+    self.roRemoveBtn=[NSButton buttonWithTitle:@"Remove" target:self action:@selector(removeShortcutApps:)];
+    self.roRemoveBtn.frame=NSMakeRect(120,18,86,28); [box addSubview:self.roRemoveBtn];
+    self.roRecordBtn=[NSButton buttonWithTitle:@"Record Shortcut" target:self action:@selector(recordAppShortcut:)];
+    self.roRecordBtn.frame=NSMakeRect(212,18,140,28); [box addSubview:self.roRecordBtn];
+}
+
+- (void)saveRightOptionShortcuts {
+    NSUserDefaults *ud=NSUserDefaults.standardUserDefaults;
+    [ud setObject:s_roShortcut ?: tp_default_shortcut() forKey:PREF_RO_SHORTCUT];
+    [ud setObject:s_roApps ?: @[] forKey:PREF_RO_APPS];
+    /* The remap may vanish under a held key, whose F18 key-up would never come. */
+    release_right_option(NULL, CGEventSourceFlagsState(kCGEventSourceStateHIDSystemState) & TP_SHORTCUT_FLAGS);
+    apply_key_remap(); /* the hidutil remap exists only while some app needs it */
+}
+
+- (void)recordDefaultShortcut:(id)sender { (void)sender; [self beginShortcutRecording:-1]; }
+
+- (void)recordAppShortcut:(id)sender {
+    (void)sender;
+    NSInteger row=self.roAppsTable.selectedRow;
+    if (row<0 || row>=(NSInteger)s_roApps.count) { NSBeep(); return; }
+    [self beginShortcutRecording:row];
+}
+
+- (void)beginShortcutRecording:(NSInteger)row {
+    [self stopShortcutRecording];
+    self.roRecordRow=row; self.roPendingModifier=-1;
+    s_roRecording=true;
+    [self.roAppsTable reloadData];
+    __weak SettingsWindowController *weakSelf=self;
+    self.roMonitor=[NSEvent addLocalMonitorForEventsMatchingMask:
+        NSEventMaskKeyDown|NSEventMaskKeyUp|NSEventMaskFlagsChanged handler:^NSEvent *(NSEvent *event) {
+            return [weakSelf recordShortcutEvent:event];
+        }];
+    [self syncState];
+}
+
+- (void)windowDidResignKey:(NSNotification *)notification {
+    (void)notification;
+    if (self.roRecordRow==-2) return;
+    [self stopShortcutRecording];
+    [self syncState];
+}
+
+- (void)stopShortcutRecording {
+    if (self.roMonitor) [NSEvent removeMonitor:self.roMonitor];
+    self.roMonitor=nil; self.roRecordRow=-2; s_roRecording=false;
+    [self.roAppsTable reloadData];
+}
+
+/* A key with modifiers records on key-down; a lone modifier records on its release. */
+- (NSEvent *)recordShortcutEvent:(NSEvent *)event {
+    if (self.roRecordRow==-2 || (event.window && event.window!=self.window)) return event;
+    CGKeyCode key=event.keyCode;
+    if (event.type==NSEventTypeFlagsChanged) {
+        if (!tp_is_modifier_key(key) || self.roPendingModifier==TP_PENDING_KEYBOARD_RO) return nil;
+        if (event.modifierFlags & tp_modifier_key_flag(key)) self.roPendingModifier=key;
+        else if (self.roPendingModifier==key) [self finishShortcutRecording:key flags:0 characters:nil];
+        return nil;
+    }
+    CGEventFlags flags=event.modifierFlags & TP_SHORTCUT_FLAGS;
+    /* hidutil turned this keyboard's Right Option into F18: record it as Right ⌥,
+     * on release like a lone modifier, so the remap never changes under a held key. */
+    BOOL keyboardF18=key==TP_KEY_F18 && event.CGEvent && tp_f18_from_keyboard(event.CGEvent);
+    if (event.type==NSEventTypeKeyUp) {
+        if (!keyboardF18) return event;
+        if (self.roPendingModifier==TP_PENDING_KEYBOARD_RO) [self finishShortcutRecording:61 flags:0 characters:nil];
+        return nil;
+    }
+    /* Right ⌥ is recorded alone: it carries no modifier flag, so combinations
+     * with it cannot be recorded faithfully. */
+    if (keyboardF18 && flags) { NSBeep(); return nil; }
+    if (keyboardF18) { self.roPendingModifier=TP_PENDING_KEYBOARD_RO; return nil; }
+    if (self.roPendingModifier==TP_PENDING_KEYBOARD_RO) { NSBeep(); return nil; }
+    self.roPendingModifier=-1;
+    if (key==53 && !flags) { [self stopShortcutRecording]; [self syncState]; return nil; }
+    [self finishShortcutRecording:key flags:flags characters:event.charactersIgnoringModifiers];
+    return nil;
+}
+
+- (void)finishShortcutRecording:(CGKeyCode)key flags:(CGEventFlags)flags characters:(NSString *)chars {
+    NSInteger row=self.roRecordRow;
+    [self stopShortcutRecording];
+    NSDictionary *shortcut=tp_valid_shortcut(@{@"key":@(key), @"flags":@(flags),
+        @"label":tp_shortcut_label(key, tp_is_modifier_key(key) ? 0 : flags, chars)});
+    if (!shortcut) { NSBeep(); [self syncState]; return; }
+    if (row<0) s_roShortcut=shortcut;
+    else if (row<(NSInteger)s_roApps.count) {
+        NSMutableDictionary *app=[shortcut mutableCopy];
+        app[@"bundle"]=s_roApps[(NSUInteger)row][@"bundle"];
+        if (s_roApps[(NSUInteger)row][@"name"]) app[@"name"]=s_roApps[(NSUInteger)row][@"name"];
+        NSMutableArray *apps=[s_roApps mutableCopy];
+        apps[(NSUInteger)row]=[app copy];
+        s_roApps=[apps copy];
+    }
+    [self saveRightOptionShortcuts];
+    [self.roAppsTable reloadData];
+    LOG("Right Option shortcut %s -> %s", row<0 ? "default" : "app", [shortcut[@"label"] UTF8String]);
+    [self syncState];
+}
+
+- (void)addShortcutApp:(id)sender {
+    (void)sender;
+    NSOpenPanel *panel=[NSOpenPanel openPanel];
+    panel.canChooseFiles=YES;
+    panel.canChooseDirectories=NO;
+    panel.allowsMultipleSelection=NO;
+    panel.message=@"Choose an application that should get its own Right Option shortcut";
+    [panel beginSheetModalForWindow:self.window completionHandler:^(NSModalResponse result) {
+        if (result!=NSModalResponseOK || !panel.URLs.firstObject) return;
+        NSURL *url=panel.URLs.firstObject;
+        NSString *bundle=[NSBundle bundleWithURL:url].bundleIdentifier;
+        if (!bundle.length) { NSBeep(); return; }
+        NSUInteger index=[s_roApps indexOfObjectPassingTest:^BOOL(NSDictionary *app, NSUInteger i, BOOL *stop) {
+            (void)i; (void)stop; return [app[@"bundle"] isEqualToString:bundle];
+        }];
+        if (index==NSNotFound) {
+            if (s_roApps.count>=TP_RO_APPS_MAX) { NSBeep(); return; }
+            NSMutableDictionary *app=[(s_roShortcut ?: tp_default_shortcut()) mutableCopy];
+            app[@"bundle"]=bundle;
+            app[@"name"]=url.lastPathComponent.stringByDeletingPathExtension ?: bundle;
+            s_roApps=[s_roApps ?: @[] arrayByAddingObject:[app copy]];
+            index=s_roApps.count-1;
+            [self saveRightOptionShortcuts];
+        }
+        [self.roAppsTable reloadData];
+        [self.roAppsTable selectRowIndexes:[NSIndexSet indexSetWithIndex:index] byExtendingSelection:NO];
+        [self beginShortcutRecording:(NSInteger)index];
+    }];
+}
+
+- (void)removeShortcutApps:(id)sender {
+    (void)sender;
+    NSIndexSet *selection=self.roAppsTable.selectedRowIndexes;
+    if (!selection.count) return;
+    [self stopShortcutRecording];
+    NSMutableArray *apps=[s_roApps mutableCopy];
+    [apps removeObjectsAtIndexes:selection];
+    s_roApps=[apps copy];
+    [self saveRightOptionShortcuts];
+    [self.roAppsTable reloadData];
+    [self.roAppsTable deselectAll:nil];
     [self syncState];
 }
 
@@ -1024,6 +1323,7 @@ static SettingsWindowController *g_settings = nil;
 }
 
 - (void)acceptWindowsSettings:(id)sender {
+    [self stopShortcutRecording];
     [self applyWindowsSettings:sender];
     self.windowsBaseline=nil;
     [self.window close];
@@ -1031,12 +1331,14 @@ static SettingsWindowController *g_settings = nil;
 
 - (void)cancelWindowsSettings:(id)sender {
     (void)sender;
+    [self stopShortcutRecording];
     [self restoreWindowsSettings];
     [self.window close];
 }
 
 - (BOOL)windowShouldClose:(NSWindow *)sender {
     (void)sender;
+    [self stopShortcutRecording];
     [self restoreWindowsSettings];
     return YES;
 }
@@ -1091,12 +1393,18 @@ static SettingsWindowController *g_settings = nil;
     self.blockMiddleCheck.state = s_blockMiddle ? NSControlStateValueOn : NSControlStateValueOff;
 
     self.slider.enabled = s_enabled;
-    self.slowTestButton.enabled = s_enabled && connected;
-    self.fastTestButton.enabled = s_enabled && connected;
     self.preferredCheck.enabled = s_enabled;
     self.blockMiddleCheck.enabled = s_enabled;
     self.fnLockCheck.enabled = s_enabled;
     self.f18Check.enabled = s_enabled;
+    self.roDefaultButton.title = self.roRecordRow == -1 ? @"Press keys…"
+        : ((s_roShortcut ?: tp_default_shortcut())[@"label"]);
+    BOOL shortcutsEditable = s_enabled && s_f18Enabled;
+    self.roDefaultButton.enabled = shortcutsEditable;
+    self.roAppsTable.enabled = shortcutsEditable;
+    NSUInteger selectedApps = self.roAppsTable.selectedRowIndexes.count;
+    self.roRemoveBtn.enabled = shortcutsEditable && selectedApps > 0;
+    self.roRecordBtn.enabled = shortcutsEditable && selectedApps == 1;
     self.swapCheck.enabled = s_enabled;
 
     self.slider.integerValue = s_sensitivity;
@@ -1106,7 +1414,7 @@ static SettingsWindowController *g_settings = nil;
     else if (!connected)
         self.applyStatus.stringValue = @"Saved · applies when keyboard reconnects";
     else if (!directInput)
-        self.applyStatus.stringValue = @"Move TrackPoint to verify sensitivity";
+        self.applyStatus.stringValue = @"";
     else if ([sensitivityStatus isEqualToString:@"hardware"])
         self.applyStatus.stringValue = [NSString stringWithFormat:
             @"Level %d · hardware sensitivity active", s_sensitivity];
@@ -1134,23 +1442,17 @@ static SettingsWindowController *g_settings = nil;
         pointer_sensitivity_status().UTF8String);
 }
 
-- (void)trySlow:(id)sender {
-    (void)sender;
-    self.slider.integerValue = 1;
-    [self sliderChanged:self.slider];
-}
-
-- (void)tryFast:(id)sender {
-    (void)sender;
-    self.slider.integerValue = 9;
-    [self sliderChanged:self.slider];
-}
-
 - (void)toggleF18:(NSButton *)btn {
     s_f18Enabled = (btn.state == NSControlStateValueOn);
     [[NSUserDefaults standardUserDefaults] setBool:s_f18Enabled forKey:PREF_F18];
     apply_key_remap();
-    LOG("F18 remap: %s", s_f18Enabled ? "ON" : "OFF");
+    if (!s_f18Enabled) {
+        release_right_option(NULL, CGEventSourceFlagsState(kCGEventSourceStateHIDSystemState) &
+                                   TP_SHORTCUT_FLAGS);
+        [self stopShortcutRecording];
+    }
+    [self syncState];
+    LOG("Right Option shortcut: %s", s_f18Enabled ? "ON" : "OFF");
 }
 
 - (void)toggleSwap:(NSButton *)btn {
@@ -1467,13 +1769,26 @@ static SettingsWindowController *g_settings = nil;
 }
 
 - (NSInteger)numberOfRowsInTableView:(NSTableView *)tableView {
-    (void)tableView;
+    if (tableView == self.roAppsTable) return (NSInteger)s_roApps.count;
     return (NSInteger)self.f12DraftFiles.count;
 }
 
 - (NSView *)tableView:(NSTableView *)tableView
    viewForTableColumn:(NSTableColumn *)tableColumn
                   row:(NSInteger)row {
+    if (tableView == self.roAppsTable) {
+        NSTextField *cell = [NSTextField labelWithString:@""];
+        cell.font = [NSFont systemFontOfSize:12];
+        cell.lineBreakMode = NSLineBreakByTruncatingTail;
+        NSDictionary *app = s_roApps[(NSUInteger)row];
+        if ([tableColumn.identifier isEqualToString:@"app"]) {
+            cell.stringValue = app[@"name"] ?: app[@"bundle"];
+            cell.toolTip = app[@"bundle"];
+        } else {
+            cell.stringValue = self.roRecordRow == row ? @"Press keys…" : app[@"label"];
+        }
+        return cell;
+    }
     (void)tableColumn;
     NSTextField *field = [tableView makeViewWithIdentifier:@"F12File" owner:self];
     if (!field) {
@@ -1492,6 +1807,12 @@ static SettingsWindowController *g_settings = nil;
 - (void)tableViewSelectionDidChange:(NSNotification *)notification {
     if (notification.object == self.f12FilesTable)
         self.f12RemoveBtn.enabled = self.f12FilesTable.selectedRowIndexes.count > 0;
+    if (notification.object == self.roAppsTable) {
+        NSUInteger selected = self.roAppsTable.selectedRowIndexes.count;
+        BOOL editable = s_enabled && s_f18Enabled;
+        self.roRemoveBtn.enabled = editable && selected > 0;
+        self.roRecordBtn.enabled = editable && selected == 1;
+    }
 }
 
 - (void)removeF12Files:(id)sender {
@@ -1932,7 +2253,7 @@ static void apply_key_remap(void) {
         [items addObject:@"{\"HIDKeyboardModifierMappingSrc\":" HID_LEFT_CMD
                          ",\"HIDKeyboardModifierMappingDst\":" HID_LEFT_OPTION "}"];
     }
-    if (s_enabled && s_f18Enabled) {
+    if (s_enabled && s_f18Enabled && tp_right_option_remapped()) {
         [items addObject:@"{\"HIDKeyboardModifierMappingSrc\":" HID_RIGHT_OPTION
                          ",\"HIDKeyboardModifierMappingDst\":" HID_F18 "}"];
     }
@@ -2152,6 +2473,10 @@ static void post_middle_click(CGPoint point) {
 }
 
 static void reset_gesture_state(void) {
+    /* Outside the tap the event flags are unknown; keep only physically held modifiers. */
+    if (s_roActive)
+        release_right_option(NULL, CGEventSourceFlagsState(kCGEventSourceStateHIDSystemState) &
+                                   TP_SHORTCUT_FLAGS);
     for (TPHIDDevice *ctx in s_tpDevices) {
         ctx->nativeMiddleDown = false;
         ctx->nativeScrolled = false;
@@ -2218,7 +2543,7 @@ static CGPoint clamp_to_active_display(CGPoint point) {
 
 /* A sender must be the matched HID device itself or its descendant, never
  * merely a device with the same VID/PID or a neighbour on the same USB hub. */
-static TPHIDDevice *ble_wheel_device(uint64_t sender) {
+static TPHIDDevice *sender_device(uint64_t sender, int productID) {
     if (!sender) return nil;
     io_registry_entry_t entry=IOServiceGetMatchingService(kIOMainPortDefault,
         IORegistryEntryIDMatching(sender));
@@ -2228,7 +2553,7 @@ static TPHIDDevice *ble_wheel_device(uint64_t sender) {
         if (IORegistryEntryGetRegistryEntryID(entry,&registryID)!=KERN_SUCCESS) break;
         for (TPHIDDevice *ctx in s_tpDevices) {
             if (!ctx->device || device_number(ctx->device,CFSTR(kIOHIDVendorIDKey))!=LENOVO_VID ||
-                device_number(ctx->device,CFSTR(kIOHIDProductIDKey))!=TP_BLE_PID) continue;
+                device_number(ctx->device,CFSTR(kIOHIDProductIDKey))!=productID) continue;
             uint64_t deviceID=0;
             io_service_t service=IOHIDDeviceGetService(ctx->device);
             if (service && IORegistryEntryGetRegistryEntryID(service,&deviceID)==KERN_SUCCESS &&
@@ -2241,6 +2566,114 @@ static TPHIDDevice *ble_wheel_device(uint64_t sender) {
     }
     if (entry) IOObjectRelease(entry);
     return found;
+}
+
+static TPHIDDevice *ble_wheel_device(uint64_t sender) {
+    return sender_device(sender, TP_BLE_PID);
+}
+
+/* Only F18 produced by a remapped Keyboard II (USB or BLE) is converted; F18 from
+ * any other keyboard, or an unknown sender, passes through unchanged. */
+static bool tp_f18_from_keyboard(CGEventRef event) {
+    if (!s_copyHIDWheel || !s_HIDWheelSender) return false;
+    CFTypeRef hid = s_copyHIDWheel(event);
+    if (!hid) return false;
+    uint64_t sender = s_HIDWheelSender(hid);
+    CFRelease(hid);
+    return sender_device(sender, TP_USB_PID) || sender_device(sender, TP_BLE_PID);
+}
+
+/* Inside the tap, post downstream of it; outside (cleanup), use the session tap. */
+static void tp_post_key(CGEventTapProxy proxy, CGKeyCode key, bool down, CGEventFlags flags) {
+    CGEventRef synthetic = CGEventCreateKeyboardEvent(NULL, key, down);
+    if (!synthetic) return;
+    if (tp_is_modifier_key(key)) CGEventSetType(synthetic, kCGEventFlagsChanged);
+    CGEventSetFlags(synthetic, flags);
+    if (proxy) CGEventTapPostEvent(proxy, synthetic);
+    else CGEventPost(kCGSessionEventTap, synthetic);
+    CFRelease(synthetic);
+}
+
+static const struct { CGEventFlags mask; CGKeyCode key; } s_shortcutModifiers[] = {
+    {kCGEventFlagMaskControl, 59}, {kCGEventFlagMaskAlternate, 58},
+    {kCGEventFlagMaskShift, 56}, {kCGEventFlagMaskCommand, 55},
+};
+
+/* Release whatever a converted press synthesized. Also used when the press can
+ * no longer end normally (tap timeout, pause, disconnect, feature turned off). */
+static void release_right_option(CGEventTapProxy proxy, CGEventFlags base) {
+    if (!s_roActive) return;
+    s_roActive = false;
+    if (tp_is_modifier_key(s_roActiveKey)) {
+        tp_post_key(proxy, s_roActiveKey, false, base);
+        return;
+    }
+    CGEventFlags current = base;
+    for (size_t i = 0; i < sizeof s_shortcutModifiers / sizeof *s_shortcutModifiers; i++)
+        if (s_roActiveMods & s_shortcutModifiers[i].mask)
+            current |= s_shortcutModifiers[i].mask | tp_modifier_side_flag(s_shortcutModifiers[i].key);
+    tp_post_key(proxy, s_roActiveKey, false, current);
+    for (size_t i = sizeof s_shortcutModifiers / sizeof *s_shortcutModifiers; i-- > 0;) {
+        if (!(s_roActiveMods & s_shortcutModifiers[i].mask)) continue;
+        current &= ~(s_shortcutModifiers[i].mask | tp_modifier_side_flag(s_shortcutModifiers[i].key));
+        tp_post_key(proxy, s_shortcutModifiers[i].key, false, current);
+    }
+    s_roActiveMods = 0;
+}
+
+/* Replace the keyboard's F18 with the shortcut for the frontmost app. The press
+ * keeps its target until release so a focus change cannot strand a modifier.
+ * The sender is checked first: F18 from any other keyboard is never touched. */
+static CGEventRef remap_right_option(CGEventTapProxy proxy, CGEventType type, CGEventRef event) {
+    if (type == kCGEventFlagsChanged) {
+        if (s_roActive && tp_is_modifier_key(s_roActiveKey) &&
+            CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode) != s_roActiveKey)
+            CGEventSetFlags(event, CGEventGetFlags(event) |
+                tp_modifier_key_flag(s_roActiveKey) | tp_modifier_side_flag(s_roActiveKey));
+        return event;
+    }
+    if (type != kCGEventKeyDown && type != kCGEventKeyUp) return event;
+    if (CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode) != TP_KEY_F18 ||
+        !tp_f18_from_keyboard(event)) {
+        /* A synthesized modifier is not in the HID state: add it to keys typed
+         * while it is held so chords (⌥E, AltGr-style input) keep working. */
+        if (s_roActive && tp_is_modifier_key(s_roActiveKey))
+            CGEventSetFlags(event, CGEventGetFlags(event) |
+                tp_modifier_key_flag(s_roActiveKey) | tp_modifier_side_flag(s_roActiveKey));
+        return event;
+    }
+    /* F-keys carry the Fn flag; it must not leak into the synthesized shortcut. */
+    CGEventFlags base = CGEventGetFlags(event) & ~kCGEventFlagMaskSecondaryFn;
+    if (type == kCGEventKeyUp) {
+        if (!s_roActive) return event;
+        release_right_option(proxy, base);
+        return NULL;
+    }
+    if (CGEventGetIntegerValueField(event, kCGKeyboardEventAutorepeat))
+        return s_roActive ? NULL : event; /* never start a press from a repeat */
+    release_right_option(proxy, base);   /* a missed key-up must not stack presses */
+    if (!s_f18Enabled || s_roRecording) return event;
+    NSDictionary *shortcut = tp_shortcut_for_app(
+        [NSWorkspace sharedWorkspace].frontmostApplication.bundleIdentifier);
+    CGKeyCode key = [shortcut[@"key"] unsignedShortValue];
+    CGEventFlags flags = [shortcut[@"flags"] unsignedLongLongValue];
+    if (key == TP_KEY_F18 && !flags) return event;
+    s_roActive = true; s_roActiveKey = key; s_roActiveMods = 0;
+    if (tp_is_modifier_key(key)) {
+        tp_post_key(proxy, key, true,
+            base | tp_modifier_key_flag(key) | tp_modifier_side_flag(key));
+        return NULL;
+    }
+    CGEventFlags current = base;
+    for (size_t i = 0; i < sizeof s_shortcutModifiers / sizeof *s_shortcutModifiers; i++) {
+        CGEventFlags mask = s_shortcutModifiers[i].mask;
+        if (!(flags & mask) || (base & mask)) continue;
+        s_roActiveMods |= mask;
+        current |= mask | tp_modifier_side_flag(s_shortcutModifiers[i].key);
+        tp_post_key(proxy, s_shortcutModifiers[i].key, true, current);
+    }
+    tp_post_key(proxy, key, true, current);
+    return NULL;
 }
 
 static CGEventRef replace_ble_wheel(CGEventRef event) {
@@ -2263,11 +2696,12 @@ static CGEventRef replace_ble_wheel(CGEventRef event) {
 
 /* ══════════════════════════════════════════════════════════════
    Unified CGEventTap at kCGHIDEventTap
-   Handles: native middle filtering and software sensitivity fallback
+   Handles: native middle filtering, software sensitivity fallback and
+   the Right Option shortcut
    ══════════════════════════════════════════════════════════════ */
 static CGEventRef unified_callback(CGEventTapProxy proxy, CGEventType type,
                                     CGEventRef event, void *refcon) {
-    (void)proxy; (void)refcon;
+    (void)refcon;
 
     if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) {
         reset_gesture_state();
@@ -2279,6 +2713,8 @@ static CGEventRef unified_callback(CGEventTapProxy proxy, CGEventType type,
 
     if (!s_enabled) return event;
 
+    if (type == kCGEventKeyDown || type == kCGEventKeyUp || type == kCGEventFlagsChanged)
+        return remap_right_option(proxy, type, event);
     if (type == kCGEventScrollWheel) return replace_ble_wheel(event);
 
     /* Consume clicks only after the scrolling state machine has seen the button. */
@@ -2342,7 +2778,10 @@ static void try_create_event_tap(void) {
         CGEventMaskBit(kCGEventMouseMoved)        |
         CGEventMaskBit(kCGEventLeftMouseDragged)  |
         CGEventMaskBit(kCGEventRightMouseDragged) |
-        CGEventMaskBit(kCGEventOtherMouseDragged);
+        CGEventMaskBit(kCGEventOtherMouseDragged) |
+        CGEventMaskBit(kCGEventKeyDown)           |
+        CGEventMaskBit(kCGEventKeyUp)             |
+        CGEventMaskBit(kCGEventFlagsChanged);
 
     s_tap = CGEventTapCreate(kCGHIDEventTap, kCGHeadInsertEventTap,
                               kCGEventTapOptionDefault, mask,
@@ -2524,12 +2963,16 @@ static void load_preferences(void) {
         PREF_F12_FILES: @[],
         PREF_ENABLED: @YES,
         PREF_BLOCK_MIDDLE: @NO,
+        PREF_RO_SHORTCUT: tp_default_shortcut(),
+        PREF_RO_APPS: @[],
     }];
     s_enabled = [ud boolForKey:PREF_ENABLED];
     s_blockMiddle = [ud boolForKey:PREF_BLOCK_MIDDLE];
     s_sensitivity = (int)MAX(1, MIN(9, [ud integerForKey:PREF_SENSITIVITY]));
     s_f18Enabled = [ud boolForKey:PREF_F18];
     s_swapEnabled = [ud boolForKey:PREF_SWAP];
+    s_roShortcut = tp_valid_shortcut([ud objectForKey:PREF_RO_SHORTCUT]) ?: tp_default_shortcut();
+    s_roApps = tp_valid_app_shortcuts([ud objectForKey:PREF_RO_APPS]);
     s_preferredScroll = [ud boolForKey:PREF_SCROLL];
     s_fnLock = [ud boolForKey:PREF_FN_LOCK];
     s_f12Mode = (TPF12Mode)MAX(TPF12Disabled,
@@ -2560,11 +3003,12 @@ int main(int argc, const char *argv[]) {
     @autoreleasepool {
         load_preferences();
 
-        LOG("prefs: enabled=%s sensitivity=%d preferred=%s fnLock=%s f18=%s swap=%s",
+        LOG("prefs: enabled=%s sensitivity=%d preferred=%s fnLock=%s rightOption=%s apps=%lu swap=%s",
             s_enabled ? "on" : "paused", s_sensitivity,
             s_preferredScroll ? "on" : "off",
-            s_fnLock ? "on" : "off", s_f18Enabled ? "on" : "off",
-            s_swapEnabled ? "on" : "off");
+            s_fnLock ? "on" : "off",
+            s_f18Enabled ? [s_roShortcut[@"label"] UTF8String] : "off",
+            (unsigned long)s_roApps.count, s_swapEnabled ? "on" : "off");
 
         NSApplication *app = [NSApplication sharedApplication];
         app.activationPolicy = NSApplicationActivationPolicyAccessory;

@@ -105,9 +105,8 @@ Click the white keyboard icon in the menu bar, then **Settings…**. Its center
 dot is red when connected, orange when attention is required, and dark gray
 when the keyboard is disconnected.
 
-Use **Try 1** and **Try 9** at the bottom of **TrackPoint** for an obvious
-slow/fast comparison. The adjacent status says whether the level was applied to
-the keyboard or saved for its next connection. **TrackPointD Enabled** in the
+A status line says whether the sensitivity level was applied to the keyboard
+or saved for its next connection. **TrackPointD Enabled** in the
 menu pauses remaps, shortcuts, and scrolling enhancements while leaving basic
 pointer input available. Scroll speed is controlled by the device/OS wheel policy, without an app-specific
 multiplier. See [Windows scrolling policy](docs/windows-scrolling.md).
@@ -139,7 +138,7 @@ app helper. Only the user can approve the final switch; the button becomes
 | ThinkPad Preferred Scrolling | Middle button + stick, vertical and horizontal | Lenovo Windows parity |
 | User Defined Key (F12 ★) | Files/apps, HTTP(S) URL, text, or disabled | Lenovo Windows parity |
 | Fn Lock | Standard F1–F12 vs. icon actions | Keyboard firmware |
-| Right Option → F18 | Convenient macOS input-source shortcut | macOS adaptation |
+| Right Option shortcut (Extras tab) | Right Option by default; optionally sends a recorded key or combination instead (e.g. ⌃Space or F18 to switch input sources), with per-app overrides | macOS adaptation |
 | Left Opt ↔ Left Cmd | Mac-style physical modifier order | macOS adaptation |
 | Scroll Speed | Vertical and horizontal TrackPoint scrolling on USB and Bluetooth | macOS adaptation |
 | Block Middle Click | Swallows the middle-button click while the keyboard is connected, so middle-button scrolling no longer opens links in new tabs (off by default) | macOS adaptation |
@@ -192,7 +191,14 @@ but the complete Windows experience is not a 100% clone. Windows-only OS
 integrations and Lenovo OSD behavior remain intentionally outside the parity
 claim.
 
-Natural scrolling, modifier swaps and F18 are useful
+Right Option keeps working as Right Option until you change it in the Extras
+tab. You can record any key or combination as its default (for example the
+shortcut you use to switch input sources) and add apps that should receive a
+different key. For example, if Right Option switches input sources on the Mac,
+add Windows App → Right ⌥ so a remote Korean Windows session still receives
+Right Alt, which can be mapped to its Hangul key there.
+
+Natural scrolling, modifier swaps and the Right Option shortcut are useful
 macOS additions, not Lenovo Windows features. Press-to-Select is deliberately
 not included: Keyboard II exposes no pressure/Z signal or native command, so
 ordinary pointer movement cannot be distinguished reliably from a press.

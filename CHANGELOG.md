@@ -4,6 +4,19 @@ Version numbers follow MAJOR.MINOR.PATCH. `version.h` defines the app version an
 monotonically increasing bundle build number. A stable release uses tag `vVERSION`.
 Only published, non-prerelease GitHub Releases are offered as updates.
 
+## Unreleased
+
+### Changed
+- Move the Right Option key to a new Extras tab. Right Option now stays Right
+  Option by default; record any key or combination (e.g. ⌃Space or F18 for an
+  input-source switch) to send instead. The key is remapped only when some
+  shortcut differs from Right Option.
+- Add per-app shortcuts, e.g. Right ⌥ for Windows App so a remote Windows session
+  receives its Hangul key.
+- Remove the "Move TrackPoint to verify sensitivity" status and the Try 1 /
+  Try 9 buttons from the settings window. Only F18 from a Keyboard II with an identified HID sender
+  is converted; other keyboards and unknown sources pass through unchanged.
+
 ## 2.7.1 — 2026-11-17
 
 ### Changed
