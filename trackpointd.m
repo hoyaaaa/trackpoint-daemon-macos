@@ -740,6 +740,7 @@ static NSRect permission_guide_frame(NSRect settings, NSRect screen, NSSize size
 @property (strong) NSButton    *roRemoveBtn;
 @property (strong) NSButton    *roRecordBtn;
 @property (strong) NSButton    *roF18Btn;
+@property (strong) NSImageView *roF18Info;
 @property (strong) id          roMonitor;
 @property (assign) NSInteger   roRecordRow;      /* -1 default, -2 idle */
 @property (assign) NSInteger   roPendingModifier;
@@ -1109,18 +1110,24 @@ static SettingsWindowController *g_settings = nil;
     self.f18Check.frame=NSMakeRect(14,334,424,20);
     [box addSubview:self.f18Check];
     NSTextField *defaultLabel=[NSTextField labelWithString:@"Default shortcut:"];
-    defaultLabel.frame=NSMakeRect(14,300,120,20);
+    defaultLabel.frame=NSMakeRect(14,299,86,20);
     [box addSubview:defaultLabel];
     self.roDefaultButton=[NSButton buttonWithTitle:@"" target:self action:@selector(recordDefaultShortcut:)];
-    self.roDefaultButton.frame=NSMakeRect(140,294,150,28);
+    self.roDefaultButton.frame=NSMakeRect(102,294,150,28);
     self.roDefaultButton.toolTip=@"Click, then press the key or key combination to send.";
     [box addSubview:self.roDefaultButton];
     self.roF18Btn=[NSButton buttonWithTitle:@"Use F18" target:self action:@selector(useF18:)];
-    self.roF18Btn.bordered=NO; /* a text button beside the recorder */
-    self.roF18Btn.contentTintColor=NSColor.linkColor;
-    self.roF18Btn.frame=NSMakeRect(296,294,70,28);
+    self.roF18Btn.bordered=NO;
+    self.roF18Btn.identifier=TP_LINK_BUTTON; /* the Windows theme draws an underlined link */
+    self.roF18Btn.frame=NSMakeRect(258,294,44,28);
     self.roF18Btn.toolTip=@"Better than ⌃Space for switching input sources: F18 is not dropped when pressed together with other keys, and switches faster.";
     [box addSubview:self.roF18Btn];
+    self.roF18Info=[NSImageView imageViewWithImage:[NSImage imageWithSystemSymbolName:@"info.circle"
+        accessibilityDescription:@"About Use F18"]];
+    self.roF18Info.frame=NSMakeRect(302,300,16,16);
+    self.roF18Info.contentTintColor=NSColor.secondaryLabelColor;
+    self.roF18Info.toolTip=self.roF18Btn.toolTip;
+    [box addSubview:self.roF18Info];
     NSTextField *help=[NSTextField wrappingLabelWithString:
         @"Click a shortcut, then press keys to record it, e.g. ⌃Space for your "
          "input-source switch, or click Use F18 while recording. Apps listed below get their own key instead, "
@@ -1171,7 +1178,7 @@ static SettingsWindowController *g_settings = nil;
 }
 
 /* Keyboard II's own F18 records as Right ⌥, so the shortcut being recorded
- * (default or app row) becomes F18 with this button. */
+ * (default or app row) becomes F18 with this link, shown only while recording. */
 - (void)useF18:(id)sender {
     (void)sender;
     if (self.roRecordRow==-2) { NSBeep(); return; }
@@ -1416,7 +1423,8 @@ static SettingsWindowController *g_settings = nil;
         : ((s_roShortcut ?: tp_default_shortcut())[@"label"]);
     BOOL shortcutsEditable = s_enabled && s_f18Enabled;
     self.roDefaultButton.enabled = shortcutsEditable;
-    self.roF18Btn.enabled = shortcutsEditable && self.roRecordRow != -2;
+    self.roF18Btn.enabled = shortcutsEditable;
+    self.roF18Btn.hidden = self.roF18Info.hidden = self.roRecordRow == -2;
     self.roAppsTable.enabled = shortcutsEditable;
     NSUInteger selectedApps = self.roAppsTable.selectedRowIndexes.count;
     self.roRemoveBtn.enabled = shortcutsEditable && selectedApps > 0;
@@ -2968,6 +2976,7 @@ static int run_self_test(void) {
 static void load_preferences(void) {
     NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
     [ud registerDefaults:@{
+        @"NSInitialToolTipDelay": @200, /* ms; e.g. the Use F18 ⓘ answers quickly */
         PREF_SENSITIVITY: @(TP_SENSITIVITY_DEFAULT),
         PREF_F18: @YES,
         PREF_SWAP: @YES,

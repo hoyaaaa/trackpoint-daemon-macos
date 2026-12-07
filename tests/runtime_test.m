@@ -1073,6 +1073,8 @@ static void test_preferences_and_editor(void) {
     assert([settings.preferredCheck.cell isKindOfClass:TPWindowsButtonCell.class]);
     assert(((TPWindowsButtonCell *)settings.preferredCheck.cell).checkboxStyle);
     assert(!((TPWindowsButtonCell *)settings.windowsApplyButton.cell).checkboxStyle);
+    TPWindowsButtonCell *f18Cell=(TPWindowsButtonCell *)settings.roF18Btn.cell;
+    assert([f18Cell isKindOfClass:TPWindowsButtonCell.class] && f18Cell.linkStyle && !f18Cell.checkboxStyle);
 
 }
 @interface TestPermissionIcon : TPPermissionIcon
@@ -1473,16 +1475,19 @@ static void test_right_option_settings(void) {
     [settings removeShortcutApps:nil];
     assert(s_roApps.count==0 && [[[TestDefaults standardUserDefaults] objectForKey:PREF_RO_APPS] count]==0);
     [settings recordAppShortcut:nil]; assert(!s_roRecording && beeps==beepsBefore+2);
-    [settings useF18:nil]; assert(beeps==beepsBefore+3); // not recording
     TestOpenPanel.expectSingleSelection=NO;
 
-    // Use F18, enabled only while recording, sets the shortcut being recorded.
+    // Use F18 appears only while recording and sets the shortcut being recorded.
     // From Right ⌥ everywhere (no remap), F18 adds the Right Option → F18 mapping.
     s_roShortcut=tp_default_shortcut();
     NSDictionary *f18Props=@{@kIOHIDVendorIDKey:@(LENOVO_VID),@kIOHIDProductIDKey:@(TP_USB_PID)};
     [s_tpDevices addObject:[[TPHIDDevice alloc] initWithDevice:(__bridge IOHIDDeviceRef)f18Props]];
-    real_sync(settings); assert(!settings.roF18Btn.enabled);
-    [settings recordDefaultShortcut:nil]; real_sync(settings); assert(settings.roF18Btn.enabled);
+    real_sync(settings); assert(settings.roF18Btn.hidden && settings.roF18Info.hidden);
+    int idleBeeps=beeps; [settings useF18:nil];
+    assert(beeps==idleBeeps+1 && [s_roShortcut[@"key"] isEqual:@61]);
+    [settings recordDefaultShortcut:nil]; real_sync(settings);
+    assert(!settings.roF18Btn.hidden && !settings.roF18Info.hidden && settings.roF18Btn.enabled);
+    assert([settings.roF18Info.toolTip isEqual:settings.roF18Btn.toolTip]);
     [tasks removeAllObjects];
     [settings useF18:nil]; real_sync(settings);
     BOOL mapsF18=NO;
@@ -1492,7 +1497,7 @@ static void test_right_option_settings(void) {
             [pair[@"HIDKeyboardModifierMappingDst"] unsignedLongLongValue]==0x70000006DULL) mapsF18=YES;
     assert(mapsF18);
     [s_tpDevices removeAllObjects];
-    assert(!s_roRecording && !settings.roF18Btn.enabled);
+    assert(!s_roRecording && settings.roF18Btn.hidden);
     assert([s_roShortcut[@"key"] isEqual:@79] && [s_roShortcut[@"label"] isEqual:@"F18"]);
     assert([[[TestDefaults standardUserDefaults] objectForKey:PREF_RO_SHORTCUT][@"key"] isEqual:@79]);
     s_roApps=@[@{@"bundle":@"com.example.a",@"key":@61,@"flags":@0,@"label":@"Right ⌥"}];

@@ -4,7 +4,7 @@ Version numbers follow MAJOR.MINOR.PATCH. `version.h` defines the app version an
 monotonically increasing bundle build number. A stable release uses tag `vVERSION`.
 Only published, non-prerelease GitHub Releases are offered as updates.
 
-## 2.8.0 — 2026-12-06
+## 2.8.0 — 2026-12-07
 
 ### Changed
 - Move the Right Option key to a new Extras tab. Right Option now stays Right
