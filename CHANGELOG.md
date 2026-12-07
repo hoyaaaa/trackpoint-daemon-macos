@@ -8,10 +8,11 @@ Only published, non-prerelease GitHub Releases are offered as updates.
 
 ### Changed
 - Move the Right Option key to a new Extras tab. Right Option now stays Right
-  Option by default; record any key or combination (e.g. ⌃Space or F18 for an
-  input-source switch) to send instead. The key is remapped only when some
-  shortcut differs from Right Option. If you used the previous Right Option →
-  F18 default, record F18 in the Extras tab after upgrading.
+  Option by default; record any key or combination (e.g. ⌃Space for an
+  input-source switch) to send instead, or click **Use F18** while recording.
+  The key is remapped only when some shortcut differs from Right Option. If you
+  used the previous Right Option → F18 default, choose **Use F18** in the Extras
+  tab after upgrading.
 - Add per-app shortcuts, e.g. Right ⌥ for Windows App so a remote Windows session
   receives its Hangul key. Only F18 from a Keyboard II with an identified HID
   sender is converted; other keyboards and unknown sources pass through unchanged.

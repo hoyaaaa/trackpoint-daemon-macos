@@ -739,6 +739,7 @@ static NSRect permission_guide_frame(NSRect settings, NSRect screen, NSSize size
 @property (strong) NSTableView *roAppsTable;
 @property (strong) NSButton    *roRemoveBtn;
 @property (strong) NSButton    *roRecordBtn;
+@property (strong) NSButton    *roF18Btn;
 @property (strong) id          roMonitor;
 @property (assign) NSInteger   roRecordRow;      /* -1 default, -2 idle */
 @property (assign) NSInteger   roPendingModifier;
@@ -1114,9 +1115,13 @@ static SettingsWindowController *g_settings = nil;
     self.roDefaultButton.frame=NSMakeRect(140,294,150,28);
     self.roDefaultButton.toolTip=@"Click, then press the key or key combination to send.";
     [box addSubview:self.roDefaultButton];
+    self.roF18Btn=[NSButton buttonWithTitle:@"Use F18" target:self action:@selector(useF18:)];
+    self.roF18Btn.frame=NSMakeRect(296,294,90,28);
+    self.roF18Btn.toolTip=@"Better than ⌃Space for switching input sources: F18 is not dropped when pressed together with other keys, and switches faster.";
+    [box addSubview:self.roF18Btn];
     NSTextField *help=[NSTextField wrappingLabelWithString:
-        @"Click a shortcut, then press keys to record it, e.g. ⌃Space or F18 for "
-         "your input-source switch. Apps listed below get their own key instead, "
+        @"Click a shortcut, then press keys to record it, e.g. ⌃Space for your "
+         "input-source switch, or click Use F18 while recording. Apps listed below get their own key instead, "
          "e.g. Windows App → Right ⌥ (Hangul key in Korean Windows)."];
     help.font=[NSFont systemFontOfSize:11];
     help.frame=NSMakeRect(14,236,424,52);
@@ -1161,6 +1166,14 @@ static SettingsWindowController *g_settings = nil;
     NSInteger row=self.roAppsTable.selectedRow;
     if (row<0 || row>=(NSInteger)s_roApps.count) { NSBeep(); return; }
     [self beginShortcutRecording:row];
+}
+
+/* Keyboard II's own F18 records as Right ⌥, so the shortcut being recorded
+ * (default or app row) becomes F18 with this button. */
+- (void)useF18:(id)sender {
+    (void)sender;
+    if (self.roRecordRow==-2) { NSBeep(); return; }
+    [self finishShortcutRecording:TP_KEY_F18 flags:0 characters:nil];
 }
 
 - (void)beginShortcutRecording:(NSInteger)row {
@@ -1401,6 +1414,7 @@ static SettingsWindowController *g_settings = nil;
         : ((s_roShortcut ?: tp_default_shortcut())[@"label"]);
     BOOL shortcutsEditable = s_enabled && s_f18Enabled;
     self.roDefaultButton.enabled = shortcutsEditable;
+    self.roF18Btn.enabled = shortcutsEditable && self.roRecordRow != -2;
     self.roAppsTable.enabled = shortcutsEditable;
     NSUInteger selectedApps = self.roAppsTable.selectedRowIndexes.count;
     self.roRemoveBtn.enabled = shortcutsEditable && selectedApps > 0;
