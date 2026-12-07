@@ -1,9 +1,9 @@
 class Trackpointd < Formula
   desc "Menu bar companion for ThinkPad TrackPoint keyboards"
   homepage "https://github.com/hoyaaaa/trackpoint-daemon-macos"
-  url "https://github.com/hoyaaaa/trackpoint-daemon-macos/releases/download/v2.7.1/trackpointd-2.7.1.tar.gz"
-  sha256 "99d7d4b9e1333a9184f0047d6b458641fcf0c224438a298c9d27c820229eda02"
-  version "2.7.1"
+  url "https://github.com/hoyaaaa/trackpoint-daemon-macos/releases/download/v2.8.0/trackpointd-2.8.0.tar.gz"
+  sha256 "e1d9579531c595944da7b51df48339b5d733f3b97295f601b7ab4d1dd2865570"
+  version "2.8.0"
   head "https://github.com/hoyaaaa/trackpoint-daemon-macos.git", branch: "main"
   license "MIT"
   depends_on macos: :monterey
