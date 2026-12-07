@@ -138,7 +138,7 @@ app helper. Only the user can approve the final switch; the button becomes
 | ThinkPad Preferred Scrolling | Middle button + stick, vertical and horizontal | Lenovo Windows parity |
 | User Defined Key (F12 ★) | Files/apps, HTTP(S) URL, text, or disabled | Lenovo Windows parity |
 | Fn Lock | Standard F1–F12 vs. icon actions | Keyboard firmware |
-| Right Option shortcut (Extras tab) | Right Option by default; optionally sends a recorded key or combination instead (e.g. ⌃Space or F18 to switch input sources), with per-app overrides | macOS adaptation |
+| Right Option shortcut (Extras tab) | Right Option by default; optionally sends a recorded key or combination instead (e.g. ⌃Space to switch input sources, or F18 via **Use F18**), with per-app overrides | macOS adaptation |
 | Left Opt ↔ Left Cmd | Mac-style physical modifier order | macOS adaptation |
 | Scroll Speed | Vertical and horizontal TrackPoint scrolling on USB and Bluetooth | macOS adaptation |
 | Block Middle Click | Swallows the middle-button click while the keyboard is connected, so middle-button scrolling no longer opens links in new tabs (off by default) | macOS adaptation |

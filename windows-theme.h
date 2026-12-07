@@ -1,12 +1,23 @@
 /* Independently drawn Windows-style controls; reference images are separate resources. */
+#define TP_LINK_BUTTON @"tp.link"
 static NSColor *tp_windows_blue(void) {
     return [NSColor colorWithSRGBRed:0 green:0.47 blue:0.84 alpha:1];
 }
 @interface TPWindowsButtonCell : NSButtonCell
 @property BOOL checkboxStyle;
+@property BOOL linkStyle; /* underlined text, for buttons tagged TP_LINK_BUTTON */
 @end
 @implementation TPWindowsButtonCell
 - (void)drawWithFrame:(NSRect)frame inView:(NSView *)view {
+    if (self.linkStyle) {
+        NSColor *color=!self.enabled ? NSColor.grayColor : self.highlighted
+            ? [NSColor colorWithSRGBRed:0 green:0.3 blue:0.6 alpha:1] : tp_windows_blue();
+        NSRect text=NSMakeRect(NSMinX(frame),NSMidY(frame)-(view.isFlipped ? 9.5 : 7.5),frame.size.width,16);
+        [self.title drawInRect:text withAttributes:@{NSFontAttributeName:self.font ?: [NSFont fontWithName:@"Tahoma" size:11],
+            NSForegroundColorAttributeName:color, NSUnderlineStyleAttributeName:@(NSUnderlineStyleSingle)}];
+        if (self.showsFirstResponder) { NSSetFocusRingStyle(NSFocusRingOnly); NSRectFill(NSInsetRect(text,-2,-1)); }
+        return;
+    }
     BOOL check = self.checkboxStyle;
     NSRect box = check ? NSMakeRect(frame.origin.x+2, NSMidY(frame)-6, 12, 12) : NSInsetRect(frame, 1, 2);
     [(check ? NSColor.whiteColor : [NSColor colorWithWhite:self.highlighted ? .81 : .89 alpha:1]) setFill];
@@ -174,7 +185,8 @@ static void tp_apply_windows_theme(NSView *view) {
         if (![button isKindOfClass:NSPopUpButton.class]) {
             NSButtonCell *old=button.cell;
             TPWindowsButtonCell *cell=[[TPWindowsButtonCell alloc] initTextCell:button.title];
-            cell.checkboxStyle = !button.bordered;
+            cell.linkStyle = [button.identifier isEqualToString:TP_LINK_BUTTON];
+            cell.checkboxStyle = !button.bordered && !cell.linkStyle;
             [cell setButtonType:cell.checkboxStyle ? NSButtonTypeSwitch : NSButtonTypeMomentaryPushIn]; cell.state=old.state;
             cell.target=old.target;cell.action=old.action;cell.keyEquivalent=old.keyEquivalent;
             cell.enabled=old.enabled;cell.font=[NSFont fontWithName:@"Tahoma" size:11];

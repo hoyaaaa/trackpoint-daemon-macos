@@ -1073,6 +1073,8 @@ static void test_preferences_and_editor(void) {
     assert([settings.preferredCheck.cell isKindOfClass:TPWindowsButtonCell.class]);
     assert(((TPWindowsButtonCell *)settings.preferredCheck.cell).checkboxStyle);
     assert(!((TPWindowsButtonCell *)settings.windowsApplyButton.cell).checkboxStyle);
+    TPWindowsButtonCell *f18Cell=(TPWindowsButtonCell *)settings.roF18Btn.cell;
+    assert([f18Cell isKindOfClass:TPWindowsButtonCell.class] && f18Cell.linkStyle && !f18Cell.checkboxStyle);
 
 }
 @interface TestPermissionIcon : TPPermissionIcon
@@ -1475,6 +1477,36 @@ static void test_right_option_settings(void) {
     [settings recordAppShortcut:nil]; assert(!s_roRecording && beeps==beepsBefore+2);
     TestOpenPanel.expectSingleSelection=NO;
 
+    // Use F18 appears only while recording and sets the shortcut being recorded.
+    // From Right ⌥ everywhere (no remap), F18 adds the Right Option → F18 mapping.
+    s_roShortcut=tp_default_shortcut();
+    NSDictionary *f18Props=@{@kIOHIDVendorIDKey:@(LENOVO_VID),@kIOHIDProductIDKey:@(TP_USB_PID)};
+    [s_tpDevices addObject:[[TPHIDDevice alloc] initWithDevice:(__bridge IOHIDDeviceRef)f18Props]];
+    real_sync(settings); assert(settings.roF18Btn.hidden && settings.roF18Info.hidden);
+    int idleBeeps=beeps; [settings useF18:nil];
+    assert(beeps==idleBeeps+1 && [s_roShortcut[@"key"] isEqual:@61]);
+    [settings recordDefaultShortcut:nil]; real_sync(settings);
+    assert(!settings.roF18Btn.hidden && !settings.roF18Info.hidden && settings.roF18Btn.enabled);
+    assert([settings.roF18Info.toolTip isEqual:settings.roF18Btn.toolTip]);
+    [tasks removeAllObjects];
+    [settings useF18:nil]; real_sync(settings);
+    BOOL mapsF18=NO;
+    assert(tasks.count==1);
+    for (NSDictionary *pair in hid_json(tasks[0][@"args"][4])[@"UserKeyMapping"])
+        if ([pair[@"HIDKeyboardModifierMappingSrc"] unsignedLongLongValue]==0x7000000E6ULL &&
+            [pair[@"HIDKeyboardModifierMappingDst"] unsignedLongLongValue]==0x70000006DULL) mapsF18=YES;
+    assert(mapsF18);
+    [s_tpDevices removeAllObjects];
+    assert(!s_roRecording && settings.roF18Btn.hidden);
+    assert([s_roShortcut[@"key"] isEqual:@79] && [s_roShortcut[@"label"] isEqual:@"F18"]);
+    assert([[[TestDefaults standardUserDefaults] objectForKey:PREF_RO_SHORTCUT][@"key"] isEqual:@79]);
+    s_roApps=@[@{@"bundle":@"com.example.a",@"key":@61,@"flags":@0,@"label":@"Right ⌥"}];
+    [settings.roAppsTable reloadData];
+    [settings.roAppsTable selectRowIndexes:[NSIndexSet indexSetWithIndex:0] byExtendingSelection:NO];
+    [settings recordAppShortcut:nil]; [settings useF18:nil];
+    assert(!s_roRecording && [s_roApps[0][@"key"] isEqual:@79] && [s_roApps[0][@"bundle"] isEqual:@"com.example.a"]);
+    s_roApps=@[]; [settings.roAppsTable reloadData];
+
     // Saving while a converted press is held releases it before the remap changes.
     s_roActive=true; s_roActiveKey=61; s_roActiveMods=0; [events removeAllObjects];
     [settings saveRightOptionShortcuts];
@@ -1486,6 +1518,7 @@ static void test_right_option_settings(void) {
     [settings toggleF18:off]; real_sync(settings);
     assert(!s_roActive && events.count==2); // turning it off mid-press releases ⌃Space
     assert(!s_roRecording && !settings.roDefaultButton.enabled && !settings.roAppsTable.enabled);
+    assert(!settings.roF18Btn.enabled);
     s_f18Enabled=YES; s_roShortcut=tp_default_shortcut(); s_roApps=@[];
     [[TestDefaults standardUserDefaults] removePersistentDomainForName:suite];
 }
