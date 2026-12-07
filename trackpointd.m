@@ -1116,7 +1116,9 @@ static SettingsWindowController *g_settings = nil;
     self.roDefaultButton.toolTip=@"Click, then press the key or key combination to send.";
     [box addSubview:self.roDefaultButton];
     self.roF18Btn=[NSButton buttonWithTitle:@"Use F18" target:self action:@selector(useF18:)];
-    self.roF18Btn.frame=NSMakeRect(296,294,90,28);
+    self.roF18Btn.bordered=NO; /* a text button beside the recorder */
+    self.roF18Btn.contentTintColor=NSColor.linkColor;
+    self.roF18Btn.frame=NSMakeRect(296,294,70,28);
     self.roF18Btn.toolTip=@"Better than ⌃Space for switching input sources: F18 is not dropped when pressed together with other keys, and switches faster.";
     [box addSubview:self.roF18Btn];
     NSTextField *help=[NSTextField wrappingLabelWithString:
