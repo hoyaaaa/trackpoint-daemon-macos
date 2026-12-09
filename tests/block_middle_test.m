@@ -1,4 +1,4 @@
-/* Run the command in README.md; intercept posting so tests never send input. */
+/* Run the command in docs/development.md; intercept posting so tests never send input. */
 #import <Cocoa/Cocoa.h>
 #import <ApplicationServices/ApplicationServices.h>
 static int clicks, scrolls;
